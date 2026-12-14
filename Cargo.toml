@@ -1,0 +1,18 @@
+[package]
+name = "RuNii"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Rust NIfTI-1 viewer inspired by MRIcroGL"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+flate2 = "1.0"
+rfd = "0.15"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
