@@ -7,7 +7,7 @@ fn main() {
         res.set("ProductName", "RuNii");
         res.set(
             "FileDescription",
-            "Lightweight Rust NIfTI-1 viewer inspired by MRIcroGL",
+            "Lightweight NIfTI viewer",
         );
         res.compile().expect("Failed to compile Windows icon resource");
     }

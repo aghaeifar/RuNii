@@ -24,13 +24,15 @@ impl YokeSync {
     pub fn new() -> Self {
         let state_path = std::env::temp_dir().join("runii_yoke_state.txt");
         let pid = std::process::id();
-        Self {
-            enabled: false,
+        let mut yoke = Self {
+            enabled: true,
             pid,
             state_path,
             last_seen_token: 0,
             last_poll: Instant::now(),
-        }
+        };
+        yoke.sync_token();
+        yoke
     }
 
     pub fn publish(&mut self, world_mm: [f64; 3], vol_idx: usize) {

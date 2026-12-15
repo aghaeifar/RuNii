@@ -2,7 +2,7 @@
 name = "RuNii"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight Rust NIfTI-1 viewer inspired by MRIcroGL"
+description = "Lightweight NIfTI viewer"
 
 [dependencies]
 eframe = "0.31"

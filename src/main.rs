@@ -28,8 +28,37 @@ fn load_app_icon_256() -> Option<egui::IconData> {
         let sz = u32::from_le_bytes(ICO[off + 8..off + 12].try_into().ok()?) as usize;
         let img_off = u32::from_le_bytes(ICO[off + 12..off + 16].try_into().ok()?) as usize;
         if w == 0 && h == 0 && img_off + sz <= ICO.len() {
-            if let Ok(icon) = eframe::icon_data::from_png_bytes(&ICO[img_off..img_off + sz]) {
-                return Some(icon);
+            let entry = &ICO[img_off..img_off + sz];
+            if entry.starts_with(b"\x89PNG\r\n\x1a\n") {
+                if let Ok(icon) = eframe::icon_data::from_png_bytes(entry) {
+                    return Some(icon);
+                }
+            } else if entry.len() >= 40 {
+                // 32-bpp DIB (BITMAPINFOHEADER + bottom-up BGRA pixels)
+                let hdr_size = u32::from_le_bytes(entry[0..4].try_into().ok()?) as usize;
+                let bw = i32::from_le_bytes(entry[4..8].try_into().ok()?).unsigned_abs() as usize;
+                let bpp = u16::from_le_bytes(entry[14..16].try_into().ok()?);
+                let bh = bw; // ICO height field is 2*h (XOR + AND masks)
+                let pixel_bytes = bw.checked_mul(bh)?.checked_mul(4)?;
+                if bpp == 32 && hdr_size >= 40 && hdr_size + pixel_bytes <= entry.len() {
+                    let src = &entry[hdr_size..hdr_size + pixel_bytes];
+                    let mut rgba = vec![0u8; pixel_bytes];
+                    for y in 0..bh {
+                        let src_row = &src[(bh - 1 - y) * bw * 4..(bh - y) * bw * 4];
+                        let dst_row = &mut rgba[y * bw * 4..(y + 1) * bw * 4];
+                        for x in 0..bw {
+                            dst_row[x * 4] = src_row[x * 4 + 2];
+                            dst_row[x * 4 + 1] = src_row[x * 4 + 1];
+                            dst_row[x * 4 + 2] = src_row[x * 4];
+                            dst_row[x * 4 + 3] = src_row[x * 4 + 3];
+                        }
+                    }
+                    return Some(egui::IconData {
+                        rgba,
+                        width: bw as u32,
+                        height: bh as u32,
+                    });
+                }
             }
         }
     }
@@ -63,4 +92,17 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |_cc| Ok(Box::new(NiiViewerApp::new(initial_files)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_embedded_256_icon() {
+        let icon = load_app_icon_256().expect("256x256 icon should decode from .ico");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 }
