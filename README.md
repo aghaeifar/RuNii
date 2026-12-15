@@ -17,9 +17,6 @@ A lightweight, standalone **NIfTI**  viewer written in Rust, inspired by [MRIcro
 git clone <your-repo-url>
 cd RuNii
 
-# Run tests
-cargo test
-
 # Build optimized release binary
 cargo build --release
 ```
