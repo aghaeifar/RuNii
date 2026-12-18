@@ -18,6 +18,7 @@ pub struct YokeSync {
 pub struct YokeState {
     pub world_mm: [f64; 3],
     pub vol_idx: usize,
+    pub dim5_idx: usize,
 }
 
 impl YokeSync {
@@ -35,7 +36,7 @@ impl YokeSync {
         yoke
     }
 
-    pub fn publish(&mut self, world_mm: [f64; 3], vol_idx: usize) {
+    pub fn publish(&mut self, world_mm: [f64; 3], vol_idx: usize, dim5_idx: usize) {
         if !self.enabled {
             return;
         }
@@ -47,8 +48,8 @@ impl YokeSync {
         self.last_seen_token = token;
 
         let payload = format!(
-            "{} {} {:.6} {:.6} {:.6} {}\n",
-            self.pid, token, world_mm[0], world_mm[1], world_mm[2], vol_idx
+            "{} {} {:.6} {:.6} {:.6} {} {}\n",
+            self.pid, token, world_mm[0], world_mm[1], world_mm[2], vol_idx, dim5_idx
         );
         let _ = fs::write(&self.state_path, payload);
     }
@@ -70,6 +71,7 @@ impl YokeSync {
         let wy: f64 = parts.next()?.parse().ok()?;
         let wz: f64 = parts.next()?.parse().ok()?;
         let vol_idx: usize = parts.next()?.parse().ok()?;
+        let dim5_idx: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
 
         if pid == self.pid || token <= self.last_seen_token {
             return None;
@@ -78,6 +80,7 @@ impl YokeSync {
         Some(YokeState {
             world_mm: [wx, wy, wz],
             vol_idx,
+            dim5_idx,
         })
     }
 

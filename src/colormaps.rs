@@ -16,15 +16,14 @@ pub enum Colormap {
 
 impl Colormap {
     pub const ALL: &'static [Colormap] = &[
-        Colormap::Grayscale,
+        Colormap::Jet,
+        Colormap::Bwr,
+        Colormap::Inferno,
         Colormap::RedYellow,
         Colormap::BlueGreen,
-        Colormap::Bwr,
         Colormap::Viridis,
         Colormap::Plasma,
-        Colormap::Inferno,
         Colormap::Turbo,
-        Colormap::Jet,
         Colormap::Red,
         Colormap::Green,
         Colormap::Blue,

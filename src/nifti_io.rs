@@ -242,12 +242,12 @@ impl AnatAxes {
 pub struct NiftiVolume {
     pub path: PathBuf,
     pub header: NiftiHeader,
-    pub dims: [usize; 4], // [nx, ny, nz, nt]
+    pub dims: [usize; 5], // [nx, ny, nz, nt, nu]
     pub pixdim: [f32; 3], // [dx, dy, dz] in mm
     pub affine: [[f64; 4]; 4],
     pub inv_affine: [[f64; 4]; 4],
     pub anat: AnatAxes,
-    pub data: Vec<f32>, // Fortran order: x + nx * (y + ny * (z + nz * t))
+    pub data: Vec<f32>, // Fortran order: x + nx * (y + ny * (z + nz * (t + nt * u)))
     pub data_min: f32,
     pub data_max: f32,
     pub robust_min: f32,
@@ -302,12 +302,18 @@ impl NiftiVolume {
         } else {
             1
         };
+        let nu = if header.dim[0] >= 5 && header.dim[5] > 1 {
+            header.dim[5] as usize
+        } else {
+            1
+        };
 
         let vox_offset = (header.vox_offset.max(348.0)) as usize;
         let total_voxels = nx
             .checked_mul(ny)
             .and_then(|v| v.checked_mul(nz))
             .and_then(|v| v.checked_mul(nt))
+            .and_then(|v| v.checked_mul(nu))
             .ok_or_else(|| "Volume dimensions overflow".to_string())?;
 
         let bytes_per_voxel = match header.datatype {
@@ -392,7 +398,7 @@ impl NiftiVolume {
         Ok(Self {
             path: path.to_path_buf(),
             header,
-            dims: [nx, ny, nz, nt],
+            dims: [nx, ny, nz, nt, nu],
             pixdim,
             affine,
             inv_affine,
@@ -406,12 +412,56 @@ impl NiftiVolume {
     }
 
     #[inline]
-    pub fn get(&self, x: usize, y: usize, z: usize, t: usize) -> f32 {
-        let [nx, ny, nz, nt] = self.dims;
-        if x >= nx || y >= ny || z >= nz || t >= nt {
+    pub fn get(&self, x: usize, y: usize, z: usize, t: usize, u: usize) -> f32 {
+        let [nx, ny, nz, nt, nu] = self.dims;
+        if x >= nx || y >= ny || z >= nz || t >= nt || u >= nu {
             return f32::NAN;
         }
-        self.data[x + nx * (y + ny * (z + nz * t))]
+        self.data[x + nx * (y + ny * (z + nz * (t + nt * u)))]
+    }
+
+    fn volume_slice(&self, t: usize, u: usize) -> &[f32] {
+        let [nx, ny, nz, nt, nu] = self.dims;
+        let t_clamped = t.min(nt.saturating_sub(1));
+        let u_clamped = u.min(nu.saturating_sub(1));
+        let vol_len = nx * ny * nz;
+        let start = (t_clamped + nt * u_clamped) * vol_len;
+        let end = (start + vol_len).min(self.data.len());
+        &self.data[start..end]
+    }
+
+    pub fn volume_min_max(&self, t: usize, u: usize) -> (f32, f32) {
+        if self.dims[3] <= 1 && self.dims[4] <= 1 {
+            return (self.data_min, self.data_max);
+        }
+        let mut vmin = f32::INFINITY;
+        let mut vmax = f32::NEG_INFINITY;
+        for &v in self.volume_slice(t, u) {
+            if v.is_finite() {
+                if v < vmin {
+                    vmin = v;
+                }
+                if v > vmax {
+                    vmax = v;
+                }
+            }
+        }
+        if !vmin.is_finite() || !vmax.is_finite() {
+            vmin = 0.0;
+            vmax = 1.0;
+        }
+        if (vmax - vmin).abs() < 1e-12 {
+            vmax = vmin + 1.0;
+        }
+        (vmin, vmax)
+    }
+
+    pub fn volume_robust_range(&self, t: usize, u: usize) -> (f32, f32) {
+        if self.dims[3] <= 1 && self.dims[4] <= 1 {
+            return (self.robust_min, self.robust_max);
+        }
+        let (vmin, vmax) = self.volume_min_max(t, u);
+        compute_robust_range(self.volume_slice(t, u), vmin, vmax)
     }
 
     pub fn voxel_to_world(&self, x: f64, y: f64, z: f64) -> [f64; 3] {
@@ -432,7 +482,14 @@ impl NiftiVolume {
         ]
     }
 
-    pub fn sample_world_nearest(&self, wx: f64, wy: f64, wz: f64, t: usize) -> Option<f32> {
+    pub fn sample_world_nearest(
+        &self,
+        wx: f64,
+        wy: f64,
+        wz: f64,
+        t: usize,
+        u: usize,
+    ) -> Option<f32> {
         let v = self.world_to_voxel(wx, wy, wz);
         let ix = v[0].round() as isize;
         let iy = v[1].round() as isize;
@@ -447,7 +504,8 @@ impl NiftiVolume {
             return None;
         }
         let t_clamped = t.min(self.dims[3].saturating_sub(1));
-        Some(self.get(ix as usize, iy as usize, iz as usize, t_clamped))
+        let u_clamped = u.min(self.dims[4].saturating_sub(1));
+        Some(self.get(ix as usize, iy as usize, iz as usize, t_clamped, u_clamped))
     }
 
     pub fn same_grid_as(&self, other: &NiftiVolume) -> bool {
@@ -672,7 +730,7 @@ mod tests {
             return;
         }
         let vol = NiftiVolume::load(p).expect("sample NIfTI should load cleanly");
-        assert_eq!(vol.dims, [76, 76, 64, 1]);
+        assert_eq!(vol.dims, [76, 76, 64, 1, 1]);
         assert_eq!(vol.header.datatype, 64);
         assert!((vol.pixdim[0] - 3.0).abs() < 1e-3);
 
@@ -739,8 +797,50 @@ mod tests {
 
         let vol = NiftiVolume::load(&tmp).expect("4D .nii.gz should load");
         let _ = std::fs::remove_file(&tmp);
-        assert_eq!(vol.dims, [2, 3, 4, 5]);
-        // Fortran order: x=1, y=2, z=3, t=4 -> 1 + 2*(2 + 3*(3 + 4*4)) = 1 + 2*(2 + 57) = 119
-        assert_eq!(vol.get(1, 2, 3, 4), 119.0);
+        assert_eq!(vol.dims, [2, 3, 4, 5, 1]);
+        // Fortran order: x=1, y=2, z=3, t=4, u=0 -> 1 + 2*(2 + 3*(3 + 4*4)) = 1 + 2*(2 + 57) = 119
+        assert_eq!(vol.get(1, 2, 3, 4, 0), 119.0);
+
+        // Per-volume min/max in 4D: each volume has 24 voxels
+        assert_eq!(vol.volume_min_max(0, 0), (0.0, 23.0));
+        assert_eq!(vol.volume_min_max(4, 0), (96.0, 119.0));
+        let (rmin0, rmax0) = vol.volume_robust_range(0, 0);
+        let (rmin4, rmax4) = vol.volume_robust_range(4, 0);
+        assert!(rmin0 >= 0.0 && rmax0 <= 23.0);
+        assert!(rmin4 >= 96.0 && rmax4 <= 119.0);
+    }
+
+    #[test]
+    fn loads_5d_nifti() {
+        let mut hdr = vec![0u8; 352];
+        hdr[0..4].copy_from_slice(&348i32.to_le_bytes());
+        // dim = [5, 2, 2, 2, 3, 4]
+        for (i, d) in [5i16, 2, 2, 2, 3, 4].iter().enumerate() {
+            hdr[40 + i * 2..42 + i * 2].copy_from_slice(&d.to_le_bytes());
+        }
+        hdr[70..72].copy_from_slice(&16i16.to_le_bytes());
+        hdr[72..74].copy_from_slice(&32i16.to_le_bytes());
+        for (i, p) in [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0].iter().enumerate() {
+            hdr[76 + i * 4..80 + i * 4].copy_from_slice(&p.to_le_bytes());
+        }
+        hdr[108..112].copy_from_slice(&352.0f32.to_le_bytes());
+        hdr[344..348].copy_from_slice(b"n+1\0");
+
+        let total = 2 * 2 * 2 * 3 * 4;
+        for idx in 0..total {
+            hdr.extend_from_slice(&(idx as f32).to_le_bytes());
+        }
+
+        let tmp = std::env::temp_dir().join("runii_test_5d.nii");
+        std::fs::write(&tmp, &hdr).unwrap();
+
+        let vol = NiftiVolume::load(&tmp).expect("5D .nii should load");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(vol.dims, [2, 2, 2, 3, 4]);
+        // Fortran order: x=1, y=1, z=1, t=2, u=3 -> 1 + 2*(1 + 2*(1 + 2*(2 + 3*3))) = 95
+        assert_eq!(vol.get(1, 1, 1, 2, 3), 95.0);
+        // Each 3D volume has 8 voxels; (t=2, u=3) is volume index 2 + 3*3 = 11 -> [88, 95]
+        assert_eq!(vol.volume_min_max(2, 3), (88.0, 95.0));
+        assert_eq!(vol.volume_min_max(0, 1), (24.0, 31.0));
     }
 }

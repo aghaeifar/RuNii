@@ -39,6 +39,7 @@ pub struct ImageLayer {
     pub visible: bool,
     pub opacity: f32,
     pub colormap: Colormap,
+    pub grayscale: bool,
     pub invert_colormap: bool,
     pub min_val: f32,
     pub max_val: f32,
@@ -70,6 +71,7 @@ impl ImageLayer {
             visible: true,
             opacity: if is_overlay { 0.65 } else { 1.0 },
             colormap,
+            grayscale: false,
             invert_colormap: false,
             min_val,
             max_val,
@@ -84,6 +86,15 @@ impl ImageLayer {
         self.volume = new_vol;
         self.file_changed = false;
         Ok(())
+    }
+
+    #[inline]
+    fn effective_colormap(&self) -> Colormap {
+        if self.grayscale {
+            Colormap::Grayscale
+        } else {
+            self.colormap
+        }
     }
 
     #[inline]
@@ -103,7 +114,7 @@ impl ImageLayer {
         } else {
             (v - self.min_val) / denom
         };
-        Some(self.colormap.map(t, self.invert_colormap))
+        Some(self.effective_colormap().map(t, self.invert_colormap))
     }
 }
 
@@ -112,6 +123,7 @@ pub struct NiiViewerApp {
     selected_layer: usize,
     cursor: [usize; 3],
     vol_idx: usize,
+    dim5_idx: usize,
     layout: ViewLayout,
     show_crosshairs: bool,
     show_header: bool,
@@ -119,10 +131,12 @@ pub struct NiiViewerApp {
     yoke: YokeSync,
     status_error: Option<String>,
 
-    // 4D playback
+    // 4D/5D playback & curve scroll accumulators
     playing_4d: bool,
     last_4d_step: Instant,
     fps_4d: f32,
+    scroll_accum_4d: f32,
+    scroll_accum_5d: f32,
 
     // File watch timer
     last_watch_check: Instant,
@@ -144,6 +158,7 @@ impl NiiViewerApp {
             selected_layer: 0,
             cursor: [0, 0, 0],
             vol_idx: 0,
+            dim5_idx: 0,
             layout: ViewLayout::Orthogonal,
             show_crosshairs: true,
             show_header: false,
@@ -153,6 +168,8 @@ impl NiiViewerApp {
             playing_4d: false,
             last_4d_step: Instant::now(),
             fps_4d: 5.0,
+            scroll_accum_4d: 0.0,
+            scroll_accum_5d: 0.0,
             last_watch_check: Instant::now(),
             dirty: true,
             title_dirty: true,
@@ -186,6 +203,7 @@ impl NiiViewerApp {
                 self.selected_layer = 0;
                 self.cursor = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
                 self.vol_idx = 0;
+                self.dim5_idx = 0;
                 self.status_error = None;
                 self.dirty = true;
                 self.title_dirty = true;
@@ -226,6 +244,14 @@ impl NiiViewerApp {
             .unwrap_or(1)
     }
 
+    fn max_nu(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| l.volume.dims[4])
+            .max()
+            .unwrap_or(1)
+    }
+
     fn any_file_changed(&self) -> bool {
         self.layers.iter().any(|l| l.file_changed)
     }
@@ -257,6 +283,10 @@ impl NiiViewerApp {
         if self.vol_idx >= max_t {
             self.vol_idx = max_t.saturating_sub(1);
         }
+        let max_u = self.max_nu();
+        if self.dim5_idx >= max_u {
+            self.dim5_idx = max_u.saturating_sub(1);
+        }
         self.status_error = if errors.is_empty() {
             None
         } else {
@@ -287,7 +317,7 @@ impl NiiViewerApp {
                 self.cursor[1] as f64,
                 self.cursor[2] as f64,
             );
-            self.yoke.publish(world, self.vol_idx);
+            self.yoke.publish(world, self.vol_idx, self.dim5_idx);
         }
     }
 
@@ -304,11 +334,14 @@ impl NiiViewerApp {
                 let ny = (vox[1].round() as isize).clamp(0, d[1].saturating_sub(1) as isize) as usize;
                 let nz = (vox[2].round() as isize).clamp(0, d[2].saturating_sub(1) as isize) as usize;
                 let max_t = self.max_nt();
+                let max_u = self.max_nu();
                 let nt = state.vol_idx.min(max_t.saturating_sub(1));
+                let nu = state.dim5_idx.min(max_u.saturating_sub(1));
 
-                if self.cursor != [nx, ny, nz] || self.vol_idx != nt {
+                if self.cursor != [nx, ny, nz] || self.vol_idx != nt || self.dim5_idx != nu {
                     self.cursor = [nx, ny, nz];
                     self.vol_idx = nt;
+                    self.dim5_idx = nu;
                     self.dirty = true;
                     self.title_dirty = true;
                 }
@@ -322,46 +355,50 @@ impl NiiViewerApp {
         };
         let [x, y, z] = self.cursor;
         let t = self.vol_idx.min(base.volume.dims[3].saturating_sub(1));
-        let val = base.volume.get(x, y, z, t);
+        let u = self.dim5_idx.min(base.volume.dims[4].saturating_sub(1));
+        let val = base.volume.get(x, y, z, t, u);
         let world = base.volume.voxel_to_world(x as f64, y as f64, z as f64);
 
-        let mut title = if self.max_nt() > 1 {
-            format!(
-                "RuNii — {} | Voxel: [{}, {}, {}] t={}/{} | World: ({:.1}, {:.1}, {:.1}) mm | Val: {:.4}",
-                base.volume.file_name(),
-                x,
-                y,
-                z,
+        let max_t = self.max_nt();
+        let max_u = self.max_nu();
+        let dim_info = match (max_t > 1, max_u > 1) {
+            (true, true) => format!(
+                " d4={}/{} d5={}/{}",
                 self.vol_idx,
-                self.max_nt().saturating_sub(1),
-                world[0],
-                world[1],
-                world[2],
-                val
-            )
-        } else {
-            format!(
-                "RuNii — {} | Voxel: [{}, {}, {}] | World: ({:.1}, {:.1}, {:.1}) mm | Val: {:.4}",
-                base.volume.file_name(),
-                x,
-                y,
-                z,
-                world[0],
-                world[1],
-                world[2],
-                val
-            )
+                max_t.saturating_sub(1),
+                self.dim5_idx,
+                max_u.saturating_sub(1)
+            ),
+            (true, false) => format!(" t={}/{}", self.vol_idx, max_t.saturating_sub(1)),
+            (false, true) => format!(" d5={}/{}", self.dim5_idx, max_u.saturating_sub(1)),
+            (false, false) => String::new(),
         };
+
+        let mut title = format!(
+            "RuNii — {} | Voxel: [{}, {}, {}]{} | World: ({:.1}, {:.1}, {:.1}) mm | Val: {:.4}",
+            base.volume.file_name(),
+            x,
+            y,
+            z,
+            dim_info,
+            world[0],
+            world[1],
+            world[2],
+            val
+        );
 
         // Append active overlay value if an overlay is loaded and visible
         for (idx, ov) in self.layers.iter().enumerate().skip(1) {
             if !ov.visible {
                 continue;
             }
-            if let Some(ov_val) = ov
-                .volume
-                .sample_world_nearest(world[0], world[1], world[2], self.vol_idx)
-            {
+            if let Some(ov_val) = ov.volume.sample_world_nearest(
+                world[0],
+                world[1],
+                world[2],
+                self.vol_idx,
+                self.dim5_idx,
+            ) {
                 title.push_str(&format!(" | Ov{}: {:.4}", idx, ov_val));
             }
         }
@@ -403,6 +440,7 @@ impl NiiViewerApp {
         let dims = base.volume.dims;
         let anat = base.volume.anat;
         let t_base = self.vol_idx.min(dims[3].saturating_sub(1));
+        let u_base = self.dim5_idx.min(dims[4].saturating_sub(1));
 
         let (h_anat, v_anat, d_anat) = Self::plane_anat_axes(plane);
         let va_h = anat.vox_axis[h_anat];
@@ -435,7 +473,7 @@ impl NiiViewerApp {
 
                 let mut rgb = [0u8; 3];
                 if base.visible {
-                    let v = base.volume.get(x, y, z, t_base);
+                    let v = base.volume.get(x, y, z, t_base, u_base);
                     if let Some(c) = base.map_value(v) {
                         rgb = c;
                     }
@@ -449,11 +487,13 @@ impl NiiViewerApp {
                     }
                     let ov_val = if same_grid[i - 1] {
                         let t_ov = self.vol_idx.min(ov.volume.dims[3].saturating_sub(1));
-                        Some(ov.volume.get(x, y, z, t_ov))
+                        let u_ov = self.dim5_idx.min(ov.volume.dims[4].saturating_sub(1));
+                        Some(ov.volume.get(x, y, z, t_ov, u_ov))
                     } else {
                         let w = *world_cache
                             .get_or_insert_with(|| base.volume.voxel_to_world(x as f64, y as f64, z as f64));
-                        ov.volume.sample_world_nearest(w[0], w[1], w[2], self.vol_idx)
+                        ov.volume
+                            .sample_world_nearest(w[0], w[1], w[2], self.vol_idx, self.dim5_idx)
                     };
 
                     if let Some(v) = ov_val {
@@ -680,45 +720,24 @@ impl NiiViewerApp {
         }
     }
 
-    fn draw_summary_quadrant(&mut self, ui: &mut egui::Ui) {
-        // Only display the 4D voxel evolution curve when a 4D NIfTI is loaded;
-        // otherwise leave the bottom-right quadrant empty.
-        if self.max_nt() <= 1 || self.layers.is_empty() {
-            return;
+    fn draw_dim_curve(
+        ui: &mut egui::Ui,
+        size: Vec2,
+        vals: &[f32],
+        cur_idx: usize,
+        title: &str,
+        axis_label: &str,
+        curve_color: Color32,
+        scroll_accum: &mut f32,
+    ) -> Option<usize> {
+        let n = vals.len();
+        if n <= 1 {
+            return None;
         }
 
-        // Choose selected layer if it is 4D, otherwise the first 4D layer.
-        let layer_idx = if self
-            .layers
-            .get(self.selected_layer)
-            .is_some_and(|l| l.volume.dims[3] > 1)
-        {
-            self.selected_layer
-        } else if let Some(idx) = self.layers.iter().position(|l| l.volume.dims[3] > 1) {
-            idx
-        } else {
-            return;
-        };
-
-        let [cx, cy, cz] = self.cursor;
-        let world = self.layers[0]
-            .volume
-            .voxel_to_world(cx as f64, cy as f64, cz as f64);
-        let layer_vol = &self.layers[layer_idx].volume;
-        let nt = layer_vol.dims[3];
-        let layer_name = layer_vol.file_name();
-
-        let mut vals = Vec::with_capacity(nt);
         let mut vmin = f32::INFINITY;
         let mut vmax = f32::NEG_INFINITY;
-        for t in 0..nt {
-            let v = if layer_idx == 0 {
-                layer_vol.get(cx, cy, cz, t)
-            } else {
-                layer_vol
-                    .sample_world_nearest(world[0], world[1], world[2], t)
-                    .unwrap_or(f32::NAN)
-            };
+        for &v in vals {
             if v.is_finite() {
                 if v < vmin {
                     vmin = v;
@@ -727,9 +746,7 @@ impl NiiViewerApp {
                     vmax = v;
                 }
             }
-            vals.push(v);
         }
-
         if !vmin.is_finite() || !vmax.is_finite() {
             vmin = 0.0;
             vmax = 1.0;
@@ -743,8 +760,7 @@ impl NiiViewerApp {
             vmax += pad_y;
         }
 
-        let avail = ui.available_size();
-        let (outer_rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+        let (outer_rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(outer_rect);
 
         painter.rect_filled(outer_rect, 4.0, Color32::from_rgb(14, 16, 20));
@@ -755,32 +771,23 @@ impl NiiViewerApp {
             egui::StrokeKind::Inside,
         );
 
-        let cur_t = self.vol_idx.min(nt.saturating_sub(1));
-        let cur_val = vals.get(cur_t).copied().unwrap_or(f32::NAN);
+        let cur = cur_idx.min(n.saturating_sub(1));
+        let cur_val = vals.get(cur).copied().unwrap_or(f32::NAN);
 
-        let title_font = egui::FontId::proportional(12.0);
-        let axis_font = egui::FontId::monospace(10.5);
+        let title_font = egui::FontId::proportional(11.5);
+        let axis_font = egui::FontId::monospace(10.0);
         painter.text(
-            Pos2::new(outer_rect.left() + 8.0, outer_rect.top() + 5.0),
+            Pos2::new(outer_rect.left() + 8.0, outer_rect.top() + 4.0),
             egui::Align2::LEFT_TOP,
-            format!(
-                "4D Curve ({})  Voxel [{}, {}, {}]  t = {}/{}  Val = {:.4}",
-                layer_name,
-                cx,
-                cy,
-                cz,
-                cur_t,
-                nt.saturating_sub(1),
-                cur_val
-            ),
+            title,
             title_font,
             Color32::from_rgb(200, 210, 225),
         );
 
-        let pad_left = 56.0;
+        let pad_left = 54.0;
         let pad_right = 14.0;
-        let pad_top = 26.0;
-        let pad_bottom = 24.0;
+        let pad_top = 22.0;
+        let pad_bottom = 20.0;
         let plot_rect = Rect::from_min_max(
             Pos2::new(outer_rect.left() + pad_left, outer_rect.top() + pad_top),
             Pos2::new(
@@ -815,31 +822,31 @@ impl NiiViewerApp {
 
         // X-axis labels
         painter.text(
-            Pos2::new(plot_rect.left(), plot_rect.bottom() + 4.0),
+            Pos2::new(plot_rect.left(), plot_rect.bottom() + 3.0),
             egui::Align2::LEFT_TOP,
             "0",
             axis_font.clone(),
             axis_color,
         );
         painter.text(
-            Pos2::new(plot_rect.center().x, plot_rect.bottom() + 4.0),
+            Pos2::new(plot_rect.center().x, plot_rect.bottom() + 3.0),
             egui::Align2::CENTER_TOP,
-            format!("t ({})", (nt - 1) / 2),
+            format!("{} ({})", axis_label, (n - 1) / 2),
             axis_font.clone(),
             axis_color,
         );
         painter.text(
-            Pos2::new(plot_rect.right(), plot_rect.bottom() + 4.0),
+            Pos2::new(plot_rect.right(), plot_rect.bottom() + 3.0),
             egui::Align2::RIGHT_TOP,
-            format!("{}", nt - 1),
+            format!("{}", n - 1),
             axis_font,
             axis_color,
         );
 
-        let denom_t = (nt.saturating_sub(1)).max(1) as f32;
+        let denom_n = (n.saturating_sub(1)).max(1) as f32;
         let denom_v = (vmax - vmin).max(1e-9);
-        let to_pos = |t: usize, v: f32| -> Pos2 {
-            let fx = t as f32 / denom_t;
+        let to_pos = |idx: usize, v: f32| -> Pos2 {
+            let fx = idx as f32 / denom_n;
             let fy = ((v - vmin) / denom_v).clamp(0.0, 1.0);
             Pos2::new(
                 plot_rect.left() + fx * plot_rect.width(),
@@ -848,28 +855,25 @@ impl NiiViewerApp {
         };
 
         // Curve polyline
-        let mut pts: Vec<Pos2> = Vec::with_capacity(nt);
-        for (t, &v) in vals.iter().enumerate() {
+        let mut pts: Vec<Pos2> = Vec::with_capacity(n);
+        for (idx, &v) in vals.iter().enumerate() {
             if v.is_finite() {
-                pts.push(to_pos(t, v));
+                pts.push(to_pos(idx, v));
             } else if pts.len() >= 2 {
                 painter.add(egui::Shape::line(
                     std::mem::take(&mut pts),
-                    Stroke::new(1.8_f32, Color32::from_rgb(80, 210, 255)),
+                    Stroke::new(1.8_f32, curve_color),
                 ));
             } else {
                 pts.clear();
             }
         }
         if pts.len() >= 2 {
-            painter.add(egui::Shape::line(
-                pts,
-                Stroke::new(1.8_f32, Color32::from_rgb(80, 210, 255)),
-            ));
+            painter.add(egui::Shape::line(pts, Stroke::new(1.8_f32, curve_color)));
         }
 
-        // Current t vertical indicator + dot
-        let cur_x = plot_rect.left() + (cur_t as f32 / denom_t) * plot_rect.width();
+        // Current index vertical indicator + dot
+        let cur_x = plot_rect.left() + (cur as f32 / denom_n) * plot_rect.width();
         painter.line_segment(
             [
                 Pos2::new(cur_x, plot_rect.top()),
@@ -878,25 +882,191 @@ impl NiiViewerApp {
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 200, 60, 180)),
         );
         if cur_val.is_finite() {
-            let dot = to_pos(cur_t, cur_val);
+            let dot = to_pos(cur, cur_val);
             painter.circle_filled(dot, 4.0, Color32::from_rgb(255, 210, 60));
         }
 
-        // Click or drag on the plot to scrub time point t
+        let mut new_idx: Option<usize> = None;
+
+        // Click or drag on the plot to scrub index
         if response.clicked() || response.dragged() {
             if let Some(pos) = response.interact_pointer_pos() {
                 if plot_rect.width() > 1.0 {
                     let fx = ((pos.x - plot_rect.left()) / plot_rect.width()).clamp(0.0, 1.0);
-                    let new_t = (fx * denom_t).round() as usize;
-                    let new_t = new_t.min(nt.saturating_sub(1));
-                    if new_t != self.vol_idx {
-                        self.vol_idx = new_t;
-                        self.dirty = true;
-                        self.title_dirty = true;
-                        self.publish_yoke();
+                    let picked = ((fx * denom_n).round() as usize).min(n.saturating_sub(1));
+                    if picked != cur_idx {
+                        new_idx = Some(picked);
                     }
                 }
             }
+        }
+
+        // Handle scroll wheel over this curve panel (1 wheel notch = 1 step)
+        if response.hovered() {
+            let raw_scroll = ui.input(|i| i.raw_scroll_delta.y);
+            let mut delta: isize = 0;
+            if raw_scroll.abs() >= 15.0 {
+                delta = if raw_scroll > 0.0 { 1 } else { -1 };
+                *scroll_accum = 0.0;
+            } else if raw_scroll.abs() > 0.0 {
+                *scroll_accum += raw_scroll;
+                const THRESHOLD: f32 = 25.0;
+                if scroll_accum.abs() >= THRESHOLD {
+                    delta = if *scroll_accum > 0.0 { 1 } else { -1 };
+                    *scroll_accum = 0.0;
+                }
+            }
+            if delta != 0 {
+                let next = (cur_idx as isize + delta)
+                    .clamp(0, n.saturating_sub(1) as isize) as usize;
+                if next != cur_idx {
+                    new_idx = Some(next);
+                }
+            }
+        } else {
+            *scroll_accum = 0.0;
+        }
+
+        new_idx
+    }
+
+    fn draw_summary_quadrant(&mut self, ui: &mut egui::Ui) {
+        // Only display evolution curves when a 4D or 5D NIfTI is loaded;
+        // otherwise leave the bottom-right quadrant empty.
+        if (self.max_nt() <= 1 && self.max_nu() <= 1) || self.layers.is_empty() {
+            return;
+        }
+
+        // Choose selected layer if it is 4D/5D, otherwise the first 4D/5D layer.
+        let is_nd = |l: &ImageLayer| l.volume.dims[3] > 1 || l.volume.dims[4] > 1;
+        let layer_idx = if self.layers.get(self.selected_layer).is_some_and(is_nd) {
+            self.selected_layer
+        } else if let Some(idx) = self.layers.iter().position(is_nd) {
+            idx
+        } else {
+            return;
+        };
+
+        let [cx, cy, cz] = self.cursor;
+        let world = self.layers[0]
+            .volume
+            .voxel_to_world(cx as f64, cy as f64, cz as f64);
+        let layer_vol = &self.layers[layer_idx].volume;
+        let nt = layer_vol.dims[3];
+        let nu = layer_vol.dims[4];
+        let has_4d = nt > 1;
+        let has_5d = nu > 1;
+        let cur_t = self.vol_idx.min(nt.saturating_sub(1));
+        let cur_u = self.dim5_idx.min(nu.saturating_sub(1));
+
+        let vals_4d: Vec<f32> = if has_4d {
+            (0..nt)
+                .map(|t| {
+                    if layer_idx == 0 {
+                        layer_vol.get(cx, cy, cz, t, cur_u)
+                    } else {
+                        layer_vol
+                            .sample_world_nearest(world[0], world[1], world[2], t, cur_u)
+                            .unwrap_or(f32::NAN)
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let vals_5d: Vec<f32> = if has_5d {
+            (0..nu)
+                .map(|u| {
+                    if layer_idx == 0 {
+                        layer_vol.get(cx, cy, cz, cur_t, u)
+                    } else {
+                        layer_vol
+                            .sample_world_nearest(world[0], world[1], world[2], cur_t, u)
+                            .unwrap_or(f32::NAN)
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let avail = ui.available_size();
+        let mut changed = false;
+
+        if has_4d && has_5d {
+            let gap = 6.0;
+            let row_h = ((avail.y - gap) * 0.5).max(40.0);
+            let row_size = Vec2::new(avail.x, row_h);
+
+            let title_4d = format!("Dim4: {} / {}", cur_t, nt.saturating_sub(1));
+            let title_5d = format!("Dim5: {} / {}", cur_u, nu.saturating_sub(1));
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = gap;
+                if let Some(new_t) = Self::draw_dim_curve(
+                    ui,
+                    row_size,
+                    &vals_4d,
+                    self.vol_idx,
+                    &title_4d,
+                    "d4",
+                    Color32::from_rgb(80, 210, 255),
+                    &mut self.scroll_accum_4d,
+                ) {
+                    self.vol_idx = new_t;
+                    changed = true;
+                }
+                if let Some(new_u) = Self::draw_dim_curve(
+                    ui,
+                    row_size,
+                    &vals_5d,
+                    self.dim5_idx,
+                    &title_5d,
+                    "d5",
+                    Color32::from_rgb(120, 235, 150),
+                    &mut self.scroll_accum_5d,
+                ) {
+                    self.dim5_idx = new_u;
+                    changed = true;
+                }
+            });
+        } else if has_4d {
+            let title = format!("Dim4: {} / {}", cur_t, nt.saturating_sub(1));
+            if let Some(new_t) = Self::draw_dim_curve(
+                ui,
+                avail,
+                &vals_4d,
+                self.vol_idx,
+                &title,
+                "d4",
+                Color32::from_rgb(80, 210, 255),
+                &mut self.scroll_accum_4d,
+            ) {
+                self.vol_idx = new_t;
+                changed = true;
+            }
+        } else if has_5d {
+            let title = format!("Dim5: {} / {}", cur_u, nu.saturating_sub(1));
+            if let Some(new_u) = Self::draw_dim_curve(
+                ui,
+                avail,
+                &vals_5d,
+                self.dim5_idx,
+                &title,
+                "d5",
+                Color32::from_rgb(120, 235, 150),
+                &mut self.scroll_accum_5d,
+            ) {
+                self.dim5_idx = new_u;
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.dirty = true;
+            self.title_dirty = true;
+            self.publish_yoke();
         }
     }
 
@@ -1016,6 +1186,7 @@ impl eframe::App for NiiViewerApp {
 
         // 4D playback stepping
         let max_nt = self.max_nt();
+        let max_nu = self.max_nu();
         if self.playing_4d && max_nt > 1 {
             let interval = Duration::from_secs_f32((1.0 / self.fps_4d.max(0.5)).max(0.02));
             if self.last_4d_step.elapsed() >= interval {
@@ -1224,12 +1395,12 @@ impl eframe::App for NiiViewerApp {
                     ui.heading("Display Settings");
                     ui.separator();
 
+                    let cur_vol_idx = self.vol_idx;
+                    let cur_dim5_idx = self.dim5_idx;
                     if let Some(layer) = self.layers.get_mut(self.selected_layer) {
                         let is_overlay = self.selected_layer > 0;
                         let dmin = layer.volume.data_min;
                         let dmax = layer.volume.data_max;
-                        let rmin = layer.volume.robust_min;
-                        let rmax = layer.volume.robust_max;
                         let speed = ((dmax - dmin).abs() / 200.0).max(1e-4);
 
                         // Colormap selector
@@ -1246,9 +1417,14 @@ impl eframe::App for NiiViewerApp {
                                 }
                             });
 
-                        if ui.checkbox(&mut layer.invert_colormap, "Invert colormap").changed() {
-                            changed = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut layer.invert_colormap, "Invert colormap").changed() {
+                                changed = true;
+                            }
+                            if ui.checkbox(&mut layer.grayscale, "Grayscale").changed() {
+                                changed = true;
+                            }
+                        });
 
                         // Opacity (especially useful for overlays)
                         if is_overlay {
@@ -1295,13 +1471,19 @@ impl eframe::App for NiiViewerApp {
 
                         ui.horizontal(|ui| {
                             if ui.small_button("Auto (2–98%)").clicked() {
+                                let (rmin, rmax) = layer
+                                    .volume
+                                    .volume_robust_range(cur_vol_idx, cur_dim5_idx);
                                 layer.min_val = rmin;
                                 layer.max_val = rmax;
                                 changed = true;
                             }
                             if ui.small_button("Full").clicked() {
-                                layer.min_val = dmin;
-                                layer.max_val = dmax;
+                                let (vmin, vmax) = layer
+                                    .volume
+                                    .volume_min_max(cur_vol_idx, cur_dim5_idx);
+                                layer.min_val = vmin;
+                                layer.max_val = vmax;
                                 changed = true;
                             }
                             if ui
@@ -1309,6 +1491,9 @@ impl eframe::App for NiiViewerApp {
                                 .on_hover_text("Center range around 0 (ideal for fieldmaps)")
                                 .clicked()
                             {
+                                let (rmin, rmax) = layer
+                                    .volume
+                                    .volume_robust_range(cur_vol_idx, cur_dim5_idx);
                                 let m = rmin.abs().max(rmax.abs()).max(1e-6);
                                 layer.min_val = -m;
                                 layer.max_val = m;
@@ -1325,7 +1510,7 @@ impl eframe::App for NiiViewerApp {
 
                     // Colorbar for currently selected layer
                     if let Some(layer) = self.layers.get(self.selected_layer) {
-                        let cmap = layer.colormap;
+                        let cmap = layer.effective_colormap();
                         let inv = layer.invert_colormap;
                         let min_v = layer.min_val;
                         let max_v = layer.max_val;
@@ -1375,34 +1560,61 @@ impl eframe::App for NiiViewerApp {
                         self.publish_yoke();
                     }
 
-                    // 4D controls
-                    if max_nt > 1 {
+                    // 4D / 5D controls
+                    if max_nt > 1 || max_nu > 1 {
                         ui.add_space(10.0);
-                        ui.heading("4D Volume (Time)");
-                        ui.separator();
-                        let mut t_changed = ui
-                            .add(
-                                egui::Slider::new(&mut self.vol_idx, 0..=max_nt.saturating_sub(1))
-                                    .text("t"),
-                            )
-                            .changed();
-                        ui.horizontal(|ui| {
-                            if ui.button("◀").clicked() && self.vol_idx > 0 {
-                                self.vol_idx -= 1;
-                                t_changed = true;
-                            }
-                            let play_lbl = if self.playing_4d { "⏸ Pause" } else { "▶ Play" };
-                            if ui.button(play_lbl).clicked() {
-                                self.playing_4d = !self.playing_4d;
-                                self.last_4d_step = Instant::now();
-                            }
-                            if ui.button("▶|").clicked() && self.vol_idx + 1 < max_nt {
-                                self.vol_idx += 1;
-                                t_changed = true;
-                            }
+                        ui.heading(if max_nu > 1 {
+                            "4D / 5D Volume"
+                        } else {
+                            "4D Volume (Time)"
                         });
-                        ui.add(egui::Slider::new(&mut self.fps_4d, 1.0..=30.0).text("FPS"));
-                        if t_changed {
+                        ui.separator();
+                        let mut nd_changed = false;
+                        if max_nt > 1 {
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.vol_idx,
+                                        0..=max_nt.saturating_sub(1),
+                                    )
+                                    .text(if max_nu > 1 { "Dim 4" } else { "t" }),
+                                )
+                                .changed()
+                            {
+                                nd_changed = true;
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("◀").clicked() && self.vol_idx > 0 {
+                                    self.vol_idx -= 1;
+                                    nd_changed = true;
+                                }
+                                let play_lbl = if self.playing_4d { "⏸ Pause" } else { "▶ Play" };
+                                if ui.button(play_lbl).clicked() {
+                                    self.playing_4d = !self.playing_4d;
+                                    self.last_4d_step = Instant::now();
+                                }
+                                if ui.button("▶|").clicked() && self.vol_idx + 1 < max_nt {
+                                    self.vol_idx += 1;
+                                    nd_changed = true;
+                                }
+                            });
+                            ui.add(egui::Slider::new(&mut self.fps_4d, 1.0..=30.0).text("FPS"));
+                        }
+                        if max_nu > 1 {
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.dim5_idx,
+                                        0..=max_nu.saturating_sub(1),
+                                    )
+                                    .text("Dim 5"),
+                                )
+                                .changed()
+                            {
+                                nd_changed = true;
+                            }
+                        }
+                        if nd_changed {
                             self.dirty = true;
                             self.title_dirty = true;
                             self.publish_yoke();
