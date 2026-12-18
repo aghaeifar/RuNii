@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
+
+concurrency:
+  group: prerelease-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -31,23 +36,26 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package Linux binary
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          BIN_NAME=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].targets[] | select(.kind[] == "bin") | .name' | head -n1)
           mkdir -p staging
-          cp "target/${{ matrix.target }}/release/runii" staging/runii
-          tar -czf "${{ matrix.asset_file }}" -C staging runii
+          cp "target/${{ matrix.target }}/release/${BIN_NAME}" "staging/${BIN_NAME}"
+          tar -czf "${{ matrix.asset_file }}" -C staging "${BIN_NAME}"
 
       - name: Package Windows binary
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $binName = ($meta.packages.targets | Where-Object { $_.kind -contains "bin" } | Select-Object -First 1).name
           New-Item -ItemType Directory -Force -Path staging | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\runii.exe" "staging\runii.exe"
-          Compress-Archive -Path "staging\runii.exe" -DestinationPath "${{ matrix.asset_file }}" -Force
+          Copy-Item "target\${{ matrix.target }}\release\${binName}.exe" "staging\${binName}.exe"
+          Compress-Archive -Path "staging\${binName}.exe" -DestinationPath "${{ matrix.asset_file }}" -Force
 
       - uses: actions/upload-artifact@v4
         with:
@@ -79,4 +87,4 @@ jobs:
             --prerelease \
             --target "$GITHUB_SHA" \
             --title "Nightly pre-release" \
-            --notes "Latest automated build from commit \`${GITHUB_SHA}\`."
+            --notes "Latest automated build from \`${GITHUB_REF_NAME}\` at commit \`${GITHUB_SHA}\`."
