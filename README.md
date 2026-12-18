@@ -14,7 +14,7 @@ A lightweight, standalone **NIfTI**  viewer written in Rust, inspired by [MRIcro
 
 ### Build & Run
 ```powershell
-git clone <your-repo-url>
+git clone https://github.com/aghaeifar/RuNii
 cd RuNii
 
 # Build optimized release binary
