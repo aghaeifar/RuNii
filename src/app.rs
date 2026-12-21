@@ -347,6 +347,17 @@ impl NiiViewerApp {
                 }
             }
         }
+
+        if let Some((min_val, max_val)) = self.yoke.poll_range() {
+            if let Some(layer) = self.layers.get_mut(self.selected_layer) {
+                if (layer.min_val - min_val).abs() > 1e-9 || (layer.max_val - max_val).abs() > 1e-9
+                {
+                    layer.min_val = min_val;
+                    layer.max_val = max_val;
+                    self.dirty = true;
+                }
+            }
+        }
     }
 
     fn build_title(&self) -> String {
@@ -594,25 +605,23 @@ impl NiiViewerApp {
         let painter = ui.painter_at(outer_rect);
 
         // Dark background + subtle border
-        painter.rect_filled(outer_rect, 4.0, Color32::from_rgb(14, 16, 20));
+        painter.rect_filled(outer_rect, 2.0, Color32::from_rgb(14, 16, 20));
         painter.rect_stroke(
             outer_rect,
-            4.0,
+            2.0,
             Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 60)),
             egui::StrokeKind::Inside,
         );
 
-        // Compute centered image rect preserving physical aspect ratio
-        let pad = 20.0;
-        let inner_w = (outer_rect.width() - pad * 2.0).max(16.0);
-        let inner_h = (outer_rect.height() - pad * 2.0 - 16.0).max(16.0);
+        // Compute centered image rect filling the panel while preserving physical aspect ratio
+        let inner_w = outer_rect.width().max(16.0);
+        let inner_h = outer_rect.height().max(16.0);
         let (img_w, img_h) = if inner_w / inner_h > phys_aspect {
             (inner_h * phys_aspect, inner_h)
         } else {
             (inner_w, inner_w / phys_aspect.max(1e-3))
         };
-        let center = Pos2::new(outer_rect.center().x, outer_rect.center().y + 6.0);
-        let img_rect = Rect::from_center_size(center, Vec2::new(img_w, img_h));
+        let img_rect = Rect::from_center_size(outer_rect.center(), Vec2::new(img_w, img_h));
 
         if let Some(tid) = tex_id {
             painter.image(
@@ -639,43 +648,54 @@ impl NiiViewerApp {
             );
         }
 
-        // Slice label and orientation markers
+        // Slice label and bold white orientation markers
         let label_font = egui::FontId::proportional(12.0);
         painter.text(
-            Pos2::new(outer_rect.left() + 8.0, outer_rect.top() + 5.0),
+            Pos2::new(outer_rect.left() + 6.0, outer_rect.top() + 4.0),
             egui::Align2::LEFT_TOP,
             slice_label,
-            label_font.clone(),
+            label_font,
             Color32::from_rgb(200, 210, 225),
         );
-        let orient_color = Color32::from_rgb(135, 150, 170);
-        painter.text(
-            Pos2::new(img_rect.center().x, img_rect.top() - 2.0),
-            egui::Align2::CENTER_BOTTOM,
-            top_lbl,
-            label_font.clone(),
-            orient_color,
-        );
-        painter.text(
-            Pos2::new(img_rect.center().x, img_rect.bottom() + 2.0),
+
+        let orient_font = egui::FontId::proportional(14.0);
+        let draw_bold_orient = |pos: Pos2, align: egui::Align2, text: &str| {
+            // Subtle dark shadow for contrast on bright slices, plus faux-bold white stroke
+            painter.text(
+                pos + Vec2::new(1.0, 1.0),
+                align,
+                text,
+                orient_font.clone(),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 200),
+            );
+            painter.text(pos, align, text, orient_font.clone(), Color32::WHITE);
+            painter.text(
+                pos + Vec2::new(0.8, 0.0),
+                align,
+                text,
+                orient_font.clone(),
+                Color32::WHITE,
+            );
+        };
+        draw_bold_orient(
+            Pos2::new(outer_rect.center().x, outer_rect.top() + 4.0),
             egui::Align2::CENTER_TOP,
+            top_lbl,
+        );
+        draw_bold_orient(
+            Pos2::new(outer_rect.center().x, outer_rect.bottom() - 4.0),
+            egui::Align2::CENTER_BOTTOM,
             bot_lbl,
-            label_font.clone(),
-            orient_color,
         );
-        painter.text(
-            Pos2::new(img_rect.left() - 4.0, img_rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            left_lbl,
-            label_font.clone(),
-            orient_color,
-        );
-        painter.text(
-            Pos2::new(img_rect.right() + 4.0, img_rect.center().y),
+        draw_bold_orient(
+            Pos2::new(outer_rect.left() + 6.0, outer_rect.center().y),
             egui::Align2::LEFT_CENTER,
+            left_lbl,
+        );
+        draw_bold_orient(
+            Pos2::new(outer_rect.right() - 6.0, outer_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
             right_lbl,
-            label_font,
-            orient_color,
         );
 
         // Handle click / drag to move crosshair
@@ -1202,7 +1222,7 @@ impl eframe::App for NiiViewerApp {
         if self.yoke.enabled || self.playing_4d {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if !self.layers.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            ctx.request_repaint_after(Duration::from_millis(150));
         }
 
         if self.dirty {
@@ -1397,6 +1417,7 @@ impl eframe::App for NiiViewerApp {
 
                     let cur_vol_idx = self.vol_idx;
                     let cur_dim5_idx = self.dim5_idx;
+                    let mut sync_range_vals: Option<(f32, f32)> = None;
                     if let Some(layer) = self.layers.get_mut(self.selected_layer) {
                         let is_overlay = self.selected_layer > 0;
                         let dmin = layer.volume.data_min;
@@ -1469,7 +1490,7 @@ impl eframe::App for NiiViewerApp {
                             }
                         });
 
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.small_button("Auto (2–98%)").clicked() {
                                 let (rmin, rmax) = layer
                                     .volume
@@ -1499,6 +1520,13 @@ impl eframe::App for NiiViewerApp {
                                 layer.max_val = m;
                                 changed = true;
                             }
+                            if ui
+                                .small_button("Synch")
+                                .on_hover_text("Copy current Min/Max range to all other open RuNii instances")
+                                .clicked()
+                            {
+                                sync_range_vals = Some((layer.min_val, layer.max_val));
+                            }
                         });
 
                         ui.small(format!("Data range: [{:.4}, {:.4}]", dmin, dmax));
@@ -1506,6 +1534,9 @@ impl eframe::App for NiiViewerApp {
                         if changed {
                             self.dirty = true;
                         }
+                    }
+                    if let Some((min_v, max_v)) = sync_range_vals {
+                        self.yoke.publish_range(min_v, max_v);
                     }
 
                     // Colorbar for currently selected layer
@@ -1624,58 +1655,64 @@ impl eframe::App for NiiViewerApp {
             });
 
         // Central viewing area
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.layers.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(120.0);
-                        ui.heading(format!("RuNii v{}", crate::APP_VERSION));
-                        ui.label("Open a NIfTI file (.nii or .nii.gz) or drag & drop it here.");
-                        ui.add_space(12.0);
-                        if ui.button("📂 Open NIfTI File").clicked() {
-                            if let Some(p) = Self::pick_nifti_file() {
-                                self.open_base(&p);
+        let panel_frame = egui::Frame::central_panel(&ctx.style()).inner_margin(2.0);
+        egui::CentralPanel::default()
+            .frame(panel_frame)
+            .show(ctx, |ui| {
+                if self.layers.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(120.0);
+                            ui.heading(format!("RuNii v{}", crate::APP_VERSION));
+                            ui.label("Open a NIfTI file (.nii or .nii.gz) or drag & drop it here.");
+                            ui.add_space(12.0);
+                            if ui.button("📂 Open NIfTI File").clicked() {
+                                if let Some(p) = Self::pick_nifti_file() {
+                                    self.open_base(&p);
+                                }
                             }
-                        }
-                    });
-                });
-                return;
-            }
-
-            match self.layout {
-                ViewLayout::Orthogonal => {
-                    let avail = ui.available_size();
-                    let gap = 6.0;
-                    let half_w = ((avail.x - gap) * 0.5).max(80.0);
-                    let half_h = ((avail.y - gap) * 0.5).max(80.0);
-
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui(Vec2::new(half_w, half_h), |ui| {
-                                self.draw_slice_pane(ui, SlicePlane::Coronal);
-                            });
-                            ui.add_space(gap);
-                            ui.allocate_ui(Vec2::new(half_w, half_h), |ui| {
-                                self.draw_slice_pane(ui, SlicePlane::Sagittal);
-                            });
-                        });
-                        ui.add_space(gap);
-                        ui.horizontal(|ui| {
-                            ui.allocate_ui(Vec2::new(half_w, half_h), |ui| {
-                                self.draw_slice_pane(ui, SlicePlane::Axial);
-                            });
-                            ui.add_space(gap);
-                            ui.allocate_ui(Vec2::new(half_w, half_h), |ui| {
-                                self.draw_summary_quadrant(ui);
-                            });
                         });
                     });
+                    return;
                 }
-                ViewLayout::Axial => self.draw_slice_pane(ui, SlicePlane::Axial),
-                ViewLayout::Coronal => self.draw_slice_pane(ui, SlicePlane::Coronal),
-                ViewLayout::Sagittal => self.draw_slice_pane(ui, SlicePlane::Sagittal),
-            }
-        });
+
+                match self.layout {
+                    ViewLayout::Orthogonal => {
+                        let avail = ui.available_size();
+                        let gap = 2.0;
+                        let half_w = ((avail.x - gap) * 0.5).max(80.0);
+                        let half_h = ((avail.y - gap) * 0.5).max(80.0);
+
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                ui.allocate_ui(Vec2::new(half_w, half_h), |ui| {
+                                    self.draw_slice_pane(ui, SlicePlane::Coronal);
+                                });
+                                ui.add_space(gap);
+                                ui.allocate_ui(Vec2::new(half_w, half_h), |ui| {
+                                    self.draw_slice_pane(ui, SlicePlane::Sagittal);
+                                });
+                            });
+                            ui.add_space(gap);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                ui.allocate_ui(Vec2::new(half_w, half_h), |ui| {
+                                    self.draw_slice_pane(ui, SlicePlane::Axial);
+                                });
+                                ui.add_space(gap);
+                                ui.allocate_ui(Vec2::new(half_w, half_h), |ui| {
+                                    self.draw_summary_quadrant(ui);
+                                });
+                            });
+                        });
+                    }
+                    ViewLayout::Axial => self.draw_slice_pane(ui, SlicePlane::Axial),
+                    ViewLayout::Coronal => self.draw_slice_pane(ui, SlicePlane::Coronal),
+                    ViewLayout::Sagittal => self.draw_slice_pane(ui, SlicePlane::Sagittal),
+                }
+            });
 
         // Header inspector window
         self.draw_header_window(ctx);
