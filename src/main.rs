@@ -75,7 +75,7 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("RuNii v{}", APP_VERSION))
-        .with_inner_size([1280.0, 820.0])
+        .with_inner_size([800.0, 560.0])
         .with_min_inner_size([800.0, 560.0])
         .with_drag_and_drop(true);
     if let Some(icon) = load_app_icon_256() {
@@ -84,6 +84,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
         ..Default::default()
     };
 
